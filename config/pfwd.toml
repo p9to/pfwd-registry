@@ -1,0 +1,4 @@
+# pfwd settings
+registry = "~/.local/state/pfwd/registry.json"
+default_host = "127.0.0.1"
+default_proto = "tcp"
