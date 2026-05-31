@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
+# shellcheck source=../lib/config.sh
+. "$ROOT_DIR/lib/config.sh"
+
+usage() {
+  cat <<'USAGE'
+pfwd - local port forward registry
+
+Usage:
+  pfwd init
+  pfwd add NAME PORT [--host HOST] [--proto tcp|udp] [--note TEXT]
+  pfwd list
+  pfwd check PORT [--host HOST] [--proto tcp|udp]
+  pfwd show NAME
+  pfwd remove NAME
+
+Environment:
+  PFWD_CONFIG    path to pfwd.toml (default: config/pfwd.toml)
+  PFWD_REGISTRY  overrides registry path from config
+USAGE
+}
+
+die() {
+  printf 'pfwd: %s\n' "$*" >&2
+  exit 2
+}
+
+registry_py() {
+  python3 - "$@" <<'PY'
+import json
+import os
+import sys
+from pathlib import Path
+
+path = Path(os.environ['PFWD_REGISTRY']).expanduser()
+cmd = sys.argv[1]
+args = sys.argv[2:]
+
+def load():
+    if not path.exists():
+        return {'forwards': []}
+    with path.open('r', encoding='utf-8') as handle:
+        data = json.load(handle)
+    if not isinstance(data, dict) or not isinstance(data.get('forwards'), list):
+        raise SystemExit('pfwd: registry must contain a forwards list')
+    return data
+
+def save(data):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_suffix(path.suffix + '.tmp')
+    with tmp.open('w', encoding='utf-8') as handle:
+        json.dump(data, handle, indent=2, sort_keys=True)
+    tmp.replace(path)
+
+def options(items):
+    parsed = {}
+    index = 0
+    while index < len(items):
+        item = items[index]
+        if item not in ('--host', '--proto', '--note'):
+            raise SystemExit(f'pfwd: unknown option: {item}')
+        if index + 1 >= len(items):
+            raise SystemExit(f'pfwd: {item} needs a value')
+        parsed[item[2:]] = items[index + 1]
+        index += 2
+    return parsed
+
+def port_number(text):
+    try:
+        value = int(text)
+    except ValueError:
+        raise SystemExit(f'pfwd: invalid port: {text}')
+    if value < 1 or value > 65535:
+        raise SystemExit(f'pfwd: port out of range: {value}')
+    return value
+
+def add():
+    if len(args) < 2:
+        raise SystemExit('pfwd: add needs NAME and PORT')
+    name = args[0]
+    port = port_number(args[1])
+    opts = options(args[2:])
+    host = opts.get('host', os.environ.get('PFWD_DEFAULT_HOST', '127.0.0.1'))
+    proto = opts.get('proto', os.environ.get('PFWD_DEFAULT_PROTO', 'tcp'))
+    note = opts.get('note', '')
+    if proto not in ('tcp', 'udp'):
+        raise SystemExit('pfwd: proto must be tcp or udp')
+    data = load()
+    for entry in data['forwards']:
+        if entry['name'] == name:
+            raise SystemExit(f'pfwd: name already registered: {name}')
+        if entry['host'] == host and int(entry['port']) == port and entry['proto'] == proto:
+            raise SystemExit(f'pfwd: conflict with {entry["name"]} on {host}:{port}/{proto}')
+    data['forwards'].append({'name': name, 'host': host, 'port': port, 'proto': proto, 'note': note})
+    data['forwards'].sort(key=lambda entry: (entry['host'], int(entry['port']), entry['proto'], entry['name']))
+    save(data)
+    print(f'registered {name} -> {host}:{port}/{proto}')
+
+def check():
+    if len(args) < 1:
+        raise SystemExit('pfwd: check needs PORT')
+    port = port_number(args[0])
+    opts = options(args[1:])
+    host = opts.get('host', os.environ.get('PFWD_DEFAULT_HOST', '127.0.0.1'))
+    proto = opts.get('proto', os.environ.get('PFWD_DEFAULT_PROTO', 'tcp'))
+    data = load()
+    for entry in data['forwards']:
+        if entry['host'] == host and int(entry['port']) == port and entry['proto'] == proto:
+            print(f'conflict {host}:{port}/{proto} -> {entry["name"]}')
+            return 1
+    print(f'available {host}:{port}/{proto}')
+    return 0
+
+def list_entries():
+    data = load()
+    if not data['forwards']:
+        print('no forwards registered')
+        return 0
+    print('NAME HOST PORT PROTO NOTE')
+    for entry in data['forwards']:
+        print(f"{entry['name']} {entry['host']} {entry['port']} {entry['proto']} {entry.get('note', '')}")
+    return 0
+
+def show():
+    if len(args) != 1:
+        raise SystemExit('pfwd: show needs NAME')
+    data = load()
+    for entry in data['forwards']:
+        if entry['name'] == args[0]:
+            print(json.dumps(entry, indent=2, sort_keys=True))
+            return 0
+    raise SystemExit(f'pfwd: not found: {args[0]}')
+
+def remove():
+    if len(args) != 1:
+        raise SystemExit('pfwd: remove needs NAME')
+    data = load()
+    kept = [entry for entry in data['forwards'] if entry['name'] != args[0]]
+    if len(kept) == len(data['forwards']):
+        raise SystemExit(f'pfwd: not found: {args[0]}')
+    data['forwards'] = kept
+    save(data)
+    print(f'removed {args[0]}')
+    return 0
+
+def init():
+    if path.exists():
+        print(f'registry exists: {path}')
+        return 0
+    save({'forwards': []})
+    print(f'created {path}')
+    return 0
+
+handlers = {
+    'init': init,
+    'add': add,
+    'list': list_entries,
+    'check': check,
+    'show': show,
+    'remove': remove,
+}
+handler = handlers.get(cmd)
+if handler is None:
+    raise SystemExit(f'pfwd: unknown command: {cmd}')
+raise SystemExit(handler())
+PY
+}
+
+main() {
+  local cmd="${1:-}"
+  if [ -z "$cmd" ]; then
+    usage
+    exit 2
+  fi
+  shift
+  load_config
+  case "$cmd" in
+    init) registry_py init ;;
+    add) registry_py add "$@" ;;
+    list) registry_py list ;;
+    check) registry_py check "$@" ;;
+    show) registry_py show "$@" ;;
+    remove) registry_py remove "$@" ;;
+    -h|--help|help) usage ;;
+    *) die "unknown command: $cmd" ;;
+  esac
+}
+
+main "$@"
