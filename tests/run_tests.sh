@@ -21,6 +21,8 @@ fail() {
 "$ROOT/bin/pfwd" init >/dev/null
 "$ROOT/bin/pfwd" add api 8080 --note 'primary api' >/dev/null
 "$ROOT/bin/pfwd" add metrics 9090 --host 0.0.0.0 >/dev/null
+"$ROOT/bin/pfwd" add cache 6379 >/dev/null
+"$ROOT/bin/pfwd" add cache-alt 6379 --host 0.0.0.0 >/dev/null
 
 if "$ROOT/bin/pfwd" add api 8081 >/dev/null 2>&1; then
   fail 'duplicate name accepted'
@@ -29,6 +31,11 @@ if "$ROOT/bin/pfwd" add web 8080 >/dev/null 2>&1; then
   fail 'port conflict accepted'
 fi
 "$ROOT/bin/pfwd" add web 8080 --host 0.0.0.0 >/dev/null
+
+if "$ROOT/bin/pfwd" check 6379 --host 127.0.0.1 >/dev/null 2>&1; then
+  fail 'host conflict not detected'
+fi
+"$ROOT/bin/pfwd" check 6379 --host 127.0.0.2 >/dev/null
 
 out="$("$ROOT/bin/pfwd" list)"
 printf '%s\n' "$out" | grep -q 'api' || fail 'api missing from list'
@@ -54,7 +61,7 @@ import sys
 with open(sys.argv[1], encoding='utf-8') as handle:
     data = json.load(handle)
 names = sorted(entry['name'] for entry in data['forwards'])
-assert names == ['metrics', 'web'], names
+assert names == ['cache', 'cache-alt', 'metrics', 'web'], names
 PY
 
 printf 'all tests passed\n'
